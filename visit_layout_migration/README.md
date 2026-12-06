@@ -86,3 +86,7 @@ left empty, and gives every node the tag the new policy has for its path.
 Runs the previous migration had to leave at the root stay there. The ones tagged
 with a visit get its new tag, so its users still see them. Only super admins see
 the others.
+
+Beamline folders keep their names. Before migrating, check in the preview that
+each is a beamline authz knows by exactly that name (`i22`, not `I22`): users
+can't see into one that isn't. The script doesn't check this.

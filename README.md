@@ -91,10 +91,9 @@ which lays the tree out like this:
 
 Tiled reads registered files as itself rather than as the user. So under
 `processed`, files can only be registered by their full path, inside
-`visit_directory` for that visit, also after following symbolic links. This is
-checked when they are registered: a link changed later, or an external link
-inside an HDF5 file, is only held to tiled's `readable_storage`.
-Under `public` any local file can be registered, and `raw` isn't restricted.
+`visit_directory` for that visit, also after following symbolic links. Under
+`public` any local file can be registered, and `raw` isn't restricted. See the
+[known limitations](#known-limitations).
 
 Every argument, with the defaults for the optional ones:
 
@@ -198,13 +197,45 @@ result.new(
 )
 ```
 
-Don't pass `access_tags`: they are set from the path. What can go wrong:
+Don't pass `access_tags`. Every node is tagged, but the server chooses the tag
+from the node's path and ignores the client's. What can go wrong:
 
 | Response | Reason |
 | --- | --- |
 | `KeyError` for the visit | the user isn't on the visit, or it has no scans yet |
 | 403 creating `processed` | the token isn't that of a user on the visit, or `scopes_map` doesn't allow users to write |
 | 403 registering a file | it isn't the full path of a file in the visit's directory |
+
+### Known limitations
+
+Access to files:
+
+- **Beamlines are kept apart by file permissions, not by this policy.** Run one
+  tiled per beamline, with only that beamline's data mounted and only its groups
+  (see `beamlines` in `Charts/tiled/values.yaml`). A tiled that can read several
+  beamlines' files lets an admin of one publish another's under `public`.
+- **Files are only checked when they are registered.** A user on a visit can
+  register a path in it and afterwards make that a symbolic link to another visit
+  on the same beamline. Tiled follows it, so that user, and everyone else on
+  their visit, can read the other visit's file. An external link inside an HDF5
+  file isn't checked against the visit either. Both take a deliberate act by
+  someone who can write to the visit's directory, and are limited to what that
+  beamline's tiled can read.
+
+Using the tree:
+
+- **Registered HDF5 and Zarr files can't be browsed as containers** by ordinary
+  users: listing or opening what is inside gives a 500. Register the datasets
+  in them as arrays instead, as in the example above.
+- **`processed` isn't checked to be a container.** A user who writes an array or
+  table with the key `processed` to the visit blocks its workflows. Nobody has the
+  scope to delete it through tiled, so that takes a change to the database.
+- **Visits have to be written without leading zeros.** `cm12345-01` is accepted,
+  but gets its own folder, tagged `12345-01`, which the visit's users can't see.
+- **The proposal code isn't checked**, since authz only has the number.
+  `zz12345-1` gets its own folder, which users on `cm12345-1` can see.
+- **A beamline's folder is only visible to users if authz knows the beamline** by
+  exactly that name. Otherwise only super admins see what is in it.
 
 ## Helm chart
 
