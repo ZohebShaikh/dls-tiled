@@ -1,42 +1,50 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["tiled[server]==0.2.23"]
+# dependencies = ["tiled[server]==0.2.18"]
 # ///
-"""Move runs into the beamline/visit/raw tree and tag them for the new policy.
+"""Move runs from the flat catalog layout into the beamline/proposal/session tree.
 
-Before, either of:  root/<run>
-                    root/<beamline>/<proposal>/<visit>/<run>
-After:              root/<beamline>/<visit>/raw/<run>
-                    e.g. root/i22/cm12345-1/raw/<run>
+Before:  root/<run uid>
+After:   root/<beamline>/<proposal>/<instrument session>/<run uid>
+         e.g. root/i22/cm12345/cm12345-1/<run uid>
 
-The catalog schema is upgraded to tiled 0.2.23 first. Everything after that is
-one transaction, so it happens completely or not at all.
+This is the layout blueapi's begin_task now writes into. The tiled schema is
+upgraded first (to --revision, default head) so the move runs against the
+nodes/nodes_closure layout this script expects.
 
-Each beamline also gets a public container, and proposal and visit containers
-left empty by the move are deleted. Tags are the ones tiled.rego gives each
-path: the beamline, "public", and 12345-1 for a visit and its raw data. Whatever
-a moved run's nodes were tagged with before is replaced, including nodes that
-had no tags.
+The new containers get the same access tags tiled.rego stamps on nodes it
+creates (its Node Tags: the node's own tag, then each ancestor's grant tag),
+and every tagged node under a moved run is retagged with its session's tags.
+Runs written under the old policy carry a bare numeric session id, which the
+new policy's user_sessions never returns, so they would become invisible to
+users otherwise.
+
+Nodes already in the tree tagged with only their own composite tag (made by
+blueapi under an earlier version of the policy, or by an earlier run of this
+script) get the full tag list too; without the ancestor tags a beamline or
+proposal grant would not reach them.
 
 Runs at the root without start.instrument / start.instrument_session, or whose
-instrument_session doesn't parse, are left where they are and listed. If they
-are tagged with a visit under an earlier policy they get its new tag, so the
-visit's users can still find them. A bare numeric session id can only be
-translated with --authz-data (the authz bundle's data.json).
+instrument_session doesn't parse, are left where they are and listed. Their
+bare numeric session id would make them invisible to everyone but admins, so
+with --authz-data (the authz bundle's data.json) any node still tagged with one
+is retagged in place from that session's beamline, proposal and visit. They
+can't be moved: the data has the proposal number but not its code ("cm"), which
+the tree's keys use. Ids the data doesn't know are listed. Safe to
+rerun: anything already moved is no longer a child of the root.
 
-Safe to rerun: anything already moved isn't looked at again. Postgres only.
+Postgres only.
 
 Example:
     uv run --script database_migration/migrate_node_structure.py \\
-        postgresql://user:pass@host:5432/tiled --dry-run
+        postgresql://user:pass@host:5432/tiled --revision head --dry-run
 """
 
 import argparse
 import asyncio
 import json
 import re
-from collections import Counter
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -47,66 +55,75 @@ from tiled.utils import ensure_specified_sql_driver
 
 ROOT_ID = 0
 # The closure table migration adds the explicit root node (id 0) and
-# nodes_closure, both of which planning the move relies on.
+# nodes_closure, both of which the move below relies on.
 CLOSURE_REVISION = "e05e918092c3"
-# The visits tiled.rego accepts, e.g. "cm12345-1"
-VISIT_RE = re.compile(r"^(?P<proposal>[a-z]{2}(?P<number>[1-9]\d*))-(?P<visit>\d+)$")
-# A visit's tag under the previous policy
-OLD_VISIT_TAG_RE = re.compile(r"^beamline:[^,]+,proposal:\d+,session:(\d+-\d+)$")
-
-# Runs at the root, and everything in a visit container of the previous tree
-ROOT_RUNS = """
-SELECT id, key, metadata #>> '{start,instrument}',
-       metadata #>> '{start,instrument_session}'
-FROM nodes WHERE parent = 0
-"""
-OLD_VISITS = """
-SELECT v.id, b.key, p.key, v.key
-FROM nodes v JOIN nodes p ON p.id = v.parent JOIN nodes b ON b.id = p.parent
-WHERE b.parent = 0 AND v.structure_family = 'container'
-"""
+# Same as blueapi's INSTRUMENT_SESSION_RE, e.g. "cm12345-1"
+INSTRUMENT_SESSION_RE = re.compile(
+    r"^(?P<proposal>[a-z]{2}(?P<proposal_number>\d+))-(?P<visit>\d+)$"
+)
 
 
-def visit_tag(visit: str) -> str:
-    match = VISIT_RE.match(visit)
-    assert match, visit
-    return f"{int(match['number'])}-{int(match['visit'])}"
+# A node's own tag as tiled.rego's beamline_tag/proposal_tag/session_tag build it
+COMPOSITE_TAG_RE = re.compile(
+    r"^beamline:(?P<beamline>[^,]+)"
+    r"(?:,proposal:(?P<proposal>\d+)(?:,session:(?P=proposal)-(?P<visit>\d+))?)?$"
+)
 
 
-def plan_root_runs(runs):
-    """Split root nodes, (id, key, beamline, visit), into (moves, skipped).
+def tags(beamline: str, proposal_number: int | None = None, visit=None) -> dict:
+    """The access blob tiled.rego stamps on a node at this level (its Node Tags):
+    the node's own tag first, then each ancestor's grant tag so a beamline or
+    proposal grant covers the subtree, and on the two container levels a
+    visible: tag so callers granted something below can still list them."""
+    beamline_tag = f"beamline:{beamline}"
+    if proposal_number is None:
+        return {"tags": [beamline_tag, f"visible:{beamline_tag}"]}
+    proposal_tag = f"{beamline_tag},proposal:{proposal_number}"
+    if visit is None:
+        return {"tags": [proposal_tag, beamline_tag, f"visible:{proposal_tag}"]}
+    session_tag = f"{proposal_tag},session:{proposal_number}-{visit}"
+    return {"tags": [session_tag, proposal_tag, beamline_tag]}
 
-    moves: (node_id, beamline, visit)
+
+def tags_from_own_tag(tag: str, sessions: dict | None = None) -> dict | None:
+    """The full access blob for a node tagged with just its own composite tag,
+    or with a bare numeric session id found in `sessions` (authz data's
+    sessions, keyed by id); None if `tag` is neither."""
+    if tag.isdigit():
+        if (session := (sessions or {}).get(tag)) is None:
+            return None
+        return tags(
+            session["beamline"], session["proposal_number"], session["visit_number"]
+        )
+    if (match := COMPOSITE_TAG_RE.match(tag)) is None:
+        return None
+    number, visit = match["proposal"], match["visit"]
+    return tags(
+        match["beamline"],
+        int(number) if number else None,
+        int(visit) if visit else None,
+    )
+
+
+def plan_moves(runs):
+    """Split root-level runs into (moves, skipped).
+
+    moves: (node_id, [(key, access_blob) for beamline, proposal, session])
     """
     moves, skipped = [], []
-    for node_id, key, beamline, visit in runs:
-        if beamline and "/" not in beamline and VISIT_RE.match(visit or ""):
-            moves.append((node_id, beamline, visit))
-        else:
-            skipped.append((key, beamline, visit))
+    for node_id, key, beamline, session in runs:
+        match = INSTRUMENT_SESSION_RE.match(session or "")
+        if not beamline or match is None:
+            skipped.append((key, beamline, session))
+            continue
+        number, visit = int(match["proposal_number"]), int(match["visit"])
+        path = [
+            (beamline, tags(beamline)),
+            (match["proposal"], tags(beamline, number)),
+            (session, tags(beamline, number, visit)),
+        ]
+        moves.append((node_id, path))
     return moves, skipped
-
-
-def plan_old_visits(nodes):
-    """The (id, beamline, visit) of the nodes, (id, beamline, proposal, visit),
-    that are visit containers in the previous tree."""
-    return [
-        (node_id, beamline, visit)
-        for node_id, beamline, proposal, visit in nodes
-        if (match := VISIT_RE.match(visit)) and match["proposal"] == proposal
-    ]
-
-
-def translate_tag(tag: str, sessions: dict) -> str | None:
-    """The new tag for a visit's tag under an earlier policy, if it is one.
-
-    sessions is authz data's, keyed by the id used as a tag at first.
-    """
-    if match := OLD_VISIT_TAG_RE.match(tag):
-        return match[1]
-    if session := sessions.get(tag):
-        return f"{session['proposal_number']}-{session['visit_number']}"
-    return None
 
 
 async def current_revision(uri: str) -> str | None:
@@ -117,219 +134,178 @@ async def current_revision(uri: str) -> str | None:
         await engine.dispose()
 
 
-async def get_or_create(conn, parent: int, key: str) -> int:
-    params = {"parent": parent, "key": key}
+async def get_or_create(conn, parent: int, key: str, access_blob: dict) -> int:
+    # Containers blueapi already made are kept as they are.
     node_id = await conn.scalar(
         text(
-            "INSERT INTO nodes (parent, key, structure_family, metadata, specs) "
-            "VALUES (:parent, :key, 'container', '{}', '[]') ON CONFLICT ON "
-            "CONSTRAINT key_parent_unique_constraint DO NOTHING RETURNING id"
+            "INSERT INTO nodes (parent, key, structure_family, metadata, specs, "
+            "access_blob) VALUES (:parent, :key, 'container', '{}', '[]', "
+            "CAST(:blob AS jsonb)) ON CONFLICT ON CONSTRAINT "
+            "key_parent_unique_constraint DO NOTHING RETURNING id"
         ),
-        params,
+        {"parent": parent, "key": key, "blob": json.dumps(access_blob)},
     )
-    return node_id or await conn.scalar(
-        text("SELECT id FROM nodes WHERE parent = :parent AND key = :key"), params
-    )
+    if node_id is None:
+        node_id = await conn.scalar(
+            text("SELECT id FROM nodes WHERE parent = :parent AND key = :key"),
+            {"parent": parent, "key": key},
+        )
+    return node_id
 
 
-async def move(conn, rows: list[dict]) -> None:
-    """Reparent nodes. nodes_closure is only kept up to date by an insert
-    trigger, so fix it by hand: unlink each moved subtree from its old ancestors,
-    then link it to its new parent and that one's ancestors."""
-    await conn.execute(
-        text(
-            "CREATE TEMP TABLE moves (node_id integer PRIMARY KEY, "
-            "new_parent integer NOT NULL) ON COMMIT DROP"
-        )
-    )
-    await conn.execute(text("INSERT INTO moves VALUES (:node_id, :new_parent)"), rows)
-    await conn.execute(
-        text(
-            "DELETE FROM nodes_closure nc USING moves m, nodes_closure sub, "
-            "nodes_closure up WHERE sub.ancestor = m.node_id "
-            "AND up.descendant = m.node_id AND up.ancestor != m.node_id "
-            "AND nc.descendant = sub.descendant AND nc.ancestor = up.ancestor"
-        )
-    )
-    await conn.execute(
-        text(
-            "INSERT INTO nodes_closure (ancestor, descendant, depth) "
-            "SELECT p.ancestor, c.descendant, p.depth + c.depth + 1 FROM moves m "
-            "JOIN nodes_closure c ON c.ancestor = m.node_id "
-            "JOIN nodes_closure p ON p.descendant = m.new_parent"
-        )
-    )
-    await conn.execute(
-        text(
-            "UPDATE nodes n SET parent = m.new_parent FROM moves m "
-            "WHERE n.id = m.node_id"
-        )
-    )
-
-
-async def add_tags(conn, names) -> None:
-    if names:
-        await conn.execute(
-            text(
-                "INSERT INTO access_tags (name, is_public) "
-                "VALUES (:name, :name_is_public) ON CONFLICT (name) DO NOTHING"
-            ),
-            [{"name": n, "name_is_public": n == "public"} for n in sorted(names)],
-        )
-
-
-async def set_tags(conn, rows: list[dict]) -> int:
-    """Make `tag` the only tag of each node, and of all below it if `subtree`."""
-    await add_tags(conn, {row["tag"] for row in rows})
-    await conn.execute(
-        text(
-            "CREATE TEMP TABLE tagged (node_id integer PRIMARY KEY, "
-            "tag_id integer NOT NULL) ON COMMIT DROP"
-        )
-    )
-    await conn.execute(
-        text(
-            "INSERT INTO tagged SELECT c.descendant, t.id "
-            "FROM nodes_closure c, access_tags t WHERE c.ancestor = :node_id "
-            "AND (c.depth = 0 OR :subtree) AND t.name = :tag"
-        ),
-        rows,
-    )
-    await conn.execute(
-        text(
-            "DELETE FROM node_access_tags_association a USING tagged t "
-            "WHERE a.node_id = t.node_id AND a.tag_id != t.tag_id"
-        )
-    )
-    await conn.execute(
-        text(
-            "INSERT INTO node_access_tags_association (node_id, tag_id) "
-            "SELECT node_id, tag_id FROM tagged ON CONFLICT DO NOTHING"
-        )
-    )
-    return await conn.scalar(text("SELECT count(*) FROM tagged"))
-
-
-async def translate_tags(conn, sessions: dict) -> None:
-    """Give what wasn't moved the new tag of the visit it was tagged with."""
-    used = (
-        await conn.execute(
-            text(
-                "SELECT t.id, t.name, count(*) FROM access_tags t "
-                "JOIN node_access_tags_association a ON a.tag_id = t.id GROUP BY t.id"
-            )
-        )
-    ).all()
-    new = {i: tag for i, name, _ in used if (tag := translate_tag(name, sessions))}
-    await add_tags(conn, set(new.values()))
-    for old_id, tag in new.items():
-        params = {"old": old_id, "new": tag}
-        await conn.execute(
-            text(
-                "INSERT INTO node_access_tags_association (node_id, tag_id) "
-                "SELECT a.node_id, t.id FROM node_access_tags_association a, "
-                "access_tags t WHERE a.tag_id = :old AND t.name = :new "
-                "ON CONFLICT DO NOTHING"
-            ),
-            params,
-        )
-        await conn.execute(
-            text("DELETE FROM node_access_tags_association WHERE tag_id = :old"),
-            params,
-        )
-    print(f"Translated {sum(n for i, _, n in used if i in new)} tags on other nodes.")
-    if unknown := sum(n for i, name, n in used if name.isdigit() and i not in new):
-        print(f"{unknown} nodes keep a session id --authz-data doesn't have.")
-
-
-async def migrate(uri: str, dry_run: bool, sessions: dict) -> None:
+async def migrate(uri: str, dry_run: bool, sessions: dict | None = None) -> None:
     engine = create_async_engine(uri)
     try:
         async with engine.begin() as conn:
-            if not dry_run:
-                # Readers may carry on; anything that writes nodes waits.
-                await conn.execute(text("LOCK TABLE nodes IN SHARE ROW EXCLUSIVE MODE"))
-            moves, skipped = plan_root_runs((await conn.execute(text(ROOT_RUNS))).all())
-            # Root nodes with no start doc are beamline containers (or anything
-            # else that isn't a run) - not worth reporting.
-            for key, beamline, visit in skipped:
-                if beamline or visit:
-                    print(f"Skipping {key}: {beamline=} {visit=}")
-            old_visits = plan_old_visits((await conn.execute(text(OLD_VISITS))).all())
-            for node_id, beamline, visit in old_visits:
-                children = await conn.scalars(
-                    text("SELECT id FROM nodes WHERE parent = :id"), {"id": node_id}
+            runs = (
+                await conn.execute(
+                    text(
+                        "SELECT id, key, metadata #>> '{start,instrument}', "
+                        "metadata #>> '{start,instrument_session}' "
+                        "FROM nodes WHERE parent = :root"
+                    ),
+                    {"root": ROOT_ID},
                 )
-                moves += [(child, beamline, visit) for child in children]
+            ).all()
+            moves, skipped = plan_moves(runs)
 
-            counts = Counter((beamline, visit) for _, beamline, visit in moves)
-            for (beamline, visit), n in sorted(counts.items()):
-                print(f"  root/{beamline}/{visit}/raw: {n} runs")
-            print(f"{len(moves)} runs to move into {len(counts)} visits.")
-            if dry_run:
+            # Root children with no start doc are the new beamline containers
+            # (or anything else that isn't a run) - not worth reporting.
+            for key, beamline, session in skipped:
+                if beamline or session:
+                    print(f"Skipping {key}: {beamline=} {session=}")
+            counts: dict[str, int] = {}
+            for _, path in moves:
+                where = "/".join(key for key, _ in path)
+                counts[where] = counts.get(where, 0) + 1
+            for where, n in sorted(counts.items()):
+                print(f"  root/{where}: {n} runs")
+            print(f"{len(moves)} runs to move into {len(counts)} sessions.")
+
+            # Nodes still carrying only their own composite tag, by that tag.
+            single = (
+                await conn.execute(
+                    text(
+                        "SELECT access_blob -> 'tags' ->> 0, count(*) FROM nodes "
+                        "WHERE jsonb_typeof(access_blob -> 'tags') = 'array' "
+                        "AND jsonb_array_length(access_blob -> 'tags') = 1 "
+                        "GROUP BY 1"
+                    )
+                )
+            ).all()
+            retags, to_retag, unknown = [], 0, 0
+            for tag, n in single:
+                if (blob := tags_from_own_tag(tag, sessions)) is not None:
+                    retags.append({"old": json.dumps([tag]), "blob": json.dumps(blob)})
+                    to_retag += n
+                elif tag.isdigit():
+                    unknown += n
+            print(f"{to_retag} nodes to give their full tags.")
+            if unknown:
+                # Includes the runs moved below, which get their tags from the move.
+                where = "not in --authz-data" if sessions else "(pass --authz-data)"
+                print(f"{unknown} nodes carry a bare session id {where}.")
+            if dry_run or not (moves or retags):
                 print("Nothing changed.")
                 return
 
-            visits = sorted(counts.keys() | {(b, v) for _, b, v in old_visits})
-            # Beamline containers with nothing to move still need the new tag, or
-            # blueapi can't see them.
-            beamlines = {beamline for beamline, _ in visits} | set(
-                await conn.scalars(
-                    text(
-                        "SELECT n.key FROM nodes n "
-                        "JOIN node_access_tags_association a ON a.node_id = n.id "
-                        "JOIN access_tags t ON t.id = a.tag_id "
-                        "WHERE n.parent = 0 AND t.name = 'beamline:' || n.key"
-                    )
-                )
-            )
-            tags, beamline_ids, raw_ids = [], {}, {}
-
-            def tag(node_id: int, name: str, subtree: bool = True) -> None:
-                tags.append({"node_id": node_id, "tag": name, "subtree": subtree})
-
-            for beamline in sorted(beamlines):
-                node_id = await get_or_create(conn, ROOT_ID, beamline)
-                beamline_ids[beamline] = node_id
-                tag(node_id, beamline, subtree=False)
-                tag(await get_or_create(conn, node_id, "public"), "public")
-            for beamline, visit in visits:
-                name = visit_tag(visit)
-                node_id = await get_or_create(conn, beamline_ids[beamline], visit)
-                raw = await get_or_create(conn, node_id, "raw")
-                raw_ids[beamline, visit] = raw
-                tag(node_id, name, subtree=False)
-                tag(raw, name)
-
-            if moves:
-                await move(
-                    conn,
-                    [
-                        {"node_id": node_id, "new_parent": raw_ids[beamline, visit]}
-                        for node_id, beamline, visit in moves
-                    ],
-                )
-            if old_visits:
-                # Their children have all moved. Then the proposals, unless
-                # something other than a visit is in them.
-                ids = {"ids": [node_id for node_id, *_ in old_visits]}
-                proposals = list(
-                    await conn.scalars(
-                        text("SELECT DISTINCT parent FROM nodes WHERE id = ANY(:ids)"),
-                        ids,
-                    )
-                )
-                await conn.execute(text("DELETE FROM nodes WHERE id = ANY(:ids)"), ids)
+            if retags:
+                # One join, so nodes is scanned once rather than once per tag
+                # (the GIN index on access_blob can't serve -> 'tags' = ...).
                 await conn.execute(
                     text(
-                        "DELETE FROM nodes p WHERE id = ANY(:ids) AND NOT EXISTS "
-                        "(SELECT FROM nodes c WHERE c.parent = p.id)"
-                    ),
-                    {"ids": proposals},
+                        "CREATE TEMP TABLE retags (old jsonb PRIMARY KEY, "
+                        "blob jsonb NOT NULL) ON COMMIT DROP"
+                    )
                 )
-            tagged = await set_tags(conn, tags) if tags else 0
-            print(f"Moved {len(moves)} runs, tagged {tagged} nodes.")
-            await translate_tags(conn, sessions)
+                await conn.execute(
+                    text(
+                        "INSERT INTO retags VALUES "
+                        "(CAST(:old AS jsonb), CAST(:blob AS jsonb))"
+                    ),
+                    retags,
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE nodes n SET access_blob = r.blob FROM retags r "
+                        "WHERE n.access_blob -> 'tags' = r.old"
+                    )
+                )
+                print(f"Gave {to_retag} nodes their full tags.")
+            if not moves:
+                return
+
+            containers: dict[tuple, int] = {}
+            rows = []
+            for node_id, path in moves:
+                parent = ROOT_ID
+                for depth in range(1, len(path) + 1):
+                    keys = tuple(key for key, _ in path[:depth])
+                    if keys not in containers:
+                        key, blob = path[depth - 1]
+                        containers[keys] = await get_or_create(conn, parent, key, blob)
+                    parent = containers[keys]
+                rows.append(
+                    {
+                        "node_id": node_id,
+                        "new_parent": parent,
+                        "blob": json.dumps(path[-1][1]),
+                    }
+                )
+
+            await conn.execute(
+                text(
+                    "CREATE TEMP TABLE moves (node_id integer PRIMARY KEY, "
+                    "new_parent integer NOT NULL, blob jsonb NOT NULL) "
+                    "ON COMMIT DROP"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO moves VALUES "
+                    "(:node_id, :new_parent, CAST(:blob AS jsonb))"
+                ),
+                rows,
+            )
+            # nodes_closure is only kept up to date by an insert trigger, so a
+            # reparent has to fix it by hand: drop the links from each run's
+            # subtree to its old ancestors (just the root), then link the
+            # subtree to every ancestor of its new parent.
+            await conn.execute(
+                text(
+                    "DELETE FROM nodes_closure nc USING moves m, nodes_closure sub "
+                    "WHERE sub.ancestor = m.node_id AND nc.descendant = sub.descendant "
+                    "AND nc.ancestor IN (SELECT ancestor FROM nodes_closure "
+                    "WHERE descendant = m.node_id AND ancestor != m.node_id)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO nodes_closure (ancestor, descendant, depth) "
+                    "SELECT p.ancestor, c.descendant, p.depth + c.depth + 1 "
+                    "FROM moves m "
+                    "JOIN nodes_closure c ON c.ancestor = m.node_id "
+                    "JOIN nodes_closure p ON p.descendant = m.new_parent"
+                )
+            )
+            await conn.execute(
+                text(
+                    "UPDATE nodes n SET parent = m.new_parent "
+                    "FROM moves m WHERE n.id = m.node_id"
+                )
+            )
+            # Untagged ({}) nodes are public under the DLS policy; leave them.
+            retagged = await conn.execute(
+                text(
+                    "UPDATE nodes n SET access_blob = m.blob "
+                    "FROM moves m JOIN nodes_closure c ON c.ancestor = m.node_id "
+                    "WHERE n.id = c.descendant AND n.access_blob -> 'tags' IS NOT NULL"
+                )
+            )
+            print(
+                f"Moved {len(rows)} runs, {len(containers)} containers in place, "
+                f"retagged {retagged.rowcount} nodes."
+            )
     finally:
         await engine.dispose()
 
@@ -340,37 +316,42 @@ def main() -> None:
     )
     parser.add_argument("database_uri", help="e.g. postgresql://user:pass@host/db")
     parser.add_argument(
+        "--revision",
+        default="head",
+        help="tiled catalog schema revision to upgrade to first (default: head)",
+    )
+    parser.add_argument(
         "--authz-data",
         type=argparse.FileType(),
-        help="the authz bundle's data.json, to translate the numeric session ids "
-        "that runs left at the root may be tagged with",
+        help="the authz bundle's data.json, to retag nodes still carrying a bare "
+        "numeric session id (e.g. runs left at the root) from that session",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Skip the schema upgrade and only print what would move",
+        help="Skip the upgrade and only print what would move",
     )
     args = parser.parse_args()
     uri = ensure_specified_sql_driver(args.database_uri)
-    sessions = {}
-    if args.authz_data:
-        data = json.load(args.authz_data)
-        sessions = data.get("diamond", {}).get("data", data)["sessions"]
 
     if (revision := asyncio.run(current_revision(uri))) is None:
         raise SystemExit("Database is not a tiled catalog; run `tiled catalog init`.")
     if not args.dry_run:
         # Alembic runs its own event loop, so this has to sit outside asyncio.run.
-        upgrade(ALEMBIC_INI_TEMPLATE_PATH, ALEMBIC_DIR, uri, "head")
+        upgrade(ALEMBIC_INI_TEMPLATE_PATH, ALEMBIC_DIR, uri, args.revision)
         revision = asyncio.run(current_revision(uri))
     print(f"Catalog schema at revision {revision}")
     if revision not in ALL_REVISIONS or ALL_REVISIONS.index(
         revision
     ) > ALL_REVISIONS.index(CLOSURE_REVISION):
         raise SystemExit(
-            f"Revision {revision} predates the closure table ({CLOSURE_REVISION}), "
-            "so a dry run can't tell what would move. Try it on a restored backup."
+            f"Revision {revision} predates the closure table ({CLOSURE_REVISION}); "
+            "upgrade to it or later before migrating."
         )
+    sessions = None
+    if args.authz_data:
+        data = json.load(args.authz_data)
+        sessions = data.get("diamond", {}).get("data", data)["sessions"]
     asyncio.run(migrate(uri, args.dry_run, sessions))
 
 

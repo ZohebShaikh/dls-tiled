@@ -39,7 +39,7 @@ jobs:
         uses: astral-sh/setup-uv@v10.0.0
 
       - name: Run integration test
-        run: uv run --locked pytest database_migration/test_integration.py
+        run: uv run --locked pytest visit_layout_migration/test_visit_layout_integration.py
 
   container:
     needs: test
