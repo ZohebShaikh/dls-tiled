@@ -9,6 +9,7 @@ authentication:
         # Keycloak tokens have no "scp" claim, so this grants these to all.
         scopes_map:
           read: ["read:metadata", "read:data"]
+          write: ["write:metadata", "write:data", "create:node", "register"]
         well_known_uri: "http://localhost:8081/realms/master/.well-known/openid-configuration"
 trees:
   - path: /
@@ -16,6 +17,7 @@ trees:
     args:
       uri: "postgresql://postgres:postgres@localhost:5433/tiled"
       writable_storage: "/tmp/data"
+      readable_storage: ["/dls"]
 access_control:
   access_policy: "dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy"
   args:

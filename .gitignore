@@ -69,3 +69,7 @@ lockfiles/
 
 # ruff cache
 .ruff_cache/
+
+# Written by database_migration/test_integration.py
+database_migration/integration/opa/opa_data/
+database_migration/integration/opa/authz/

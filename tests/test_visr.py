@@ -7,6 +7,7 @@ import numpy
 import pytest
 from fastapi import HTTPException
 from scanspec.specs import Ellipse, Line, Spiral
+from tiled.access_control.access_policies import NO_ACCESS, DummyAccessPolicy
 from tiled.adapters.utils import DataNotReadyError
 from tiled.catalog import in_memory
 from tiled.client import Context, from_context
@@ -95,10 +96,43 @@ def test_binned_reports_empty_bins_as_null_and_keeps_a_measured_zero(client):
     assert response.json()["RedTotal"] == [[0.0, None], [None, 5.0]]
 
 
-def test_binned_missing_run_is_422(client):
+def test_binned_missing_run_is_404(client):
     response = client.context.http_client.get("/api/v1/binned/nonexistent")
 
-    assert response.status_code == 422
+    assert response.status_code == 404
+
+
+def test_binned_finds_run_in_a_visit(client):
+    raw = client
+    for key in ("i22", "cm12345-1", "raw"):
+        raw = raw.create_container(key)
+    write_step_scan(raw)
+
+    response = client.context.http_client.get(
+        "/api/v1/binned/i22/cm12345-1/raw/scan", params={"width": 2, "height": 2}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["n_points"] == 8
+
+
+class HiddenPolicy(DummyAccessPolicy):
+    """Hides every node from everyone."""
+
+    async def filters(self, *args, **kwargs):  # type: ignore
+        return NO_ACCESS
+
+
+@pytest.mark.parametrize("endpoint", ["binned", "render"])
+def test_run_hidden_by_the_access_policy_is_404(client, endpoint):
+    write_step_scan(client)
+    http = client.context.http_client
+    # Someone who may see the run has had the result computed and shared.
+    assert http.get(f"/api/v1/{endpoint}/scan").status_code == 200
+
+    http.app.state.access_policy = HiddenPolicy()
+
+    assert http.get(f"/api/v1/{endpoint}/scan").status_code == 404
 
 
 def test_compute_binned_image_empty_bins_are_zero():

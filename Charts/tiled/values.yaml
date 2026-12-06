@@ -131,7 +131,7 @@ ingress:
 
 # Envoy proxy that performs regex-based routing to the per-beamline
 # Services, matching requests where the beamline name is the first segment of
-# the tiled path (e.g. /api/v1/search/p51/cm44254/cm44254-1/data) and
+# the tiled path (e.g. /api/v1/search/p51/cm44254-1/raw) and
 # forwarding the complete, unmodified request to that beamline's own
 # Service. This exists because the Ingress resource itself can't do regex
 # path matching under the cluster's Kyverno policy (see ingress.annotations

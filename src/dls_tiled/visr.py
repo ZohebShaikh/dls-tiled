@@ -43,7 +43,7 @@ from tiled.server.authentication import (  # type: ignore
     get_session_state,
 )
 from tiled.server.core import NoEntry
-from tiled.server.dependencies import get_root_tree  # type: ignore
+from tiled.server.dependencies import get_entry, get_root_tree  # type: ignore
 from tiled.server.schemas import Principal
 from tiled.type_aliases import AccessTags, Scopes
 
@@ -610,6 +610,31 @@ async def get_readbacks(root, uid, readback_x):
     return numpy.array([readback_x, readback_y, readback_z]), scan_type
 
 
+async def _find_run(
+    request, path, principal, authn_access_tags, authn_scopes, session_state
+):
+    """The run's parent and key, having checked that the caller may read the run.
+
+    The data is then read through the parent's lookup_adapter, which doesn't
+    apply the access policy, so this has to come first on every request.
+    """
+    root = request.app.state.root_tree
+    await get_entry(
+        path,
+        ["read:data"],
+        principal,
+        authn_access_tags,
+        authn_scopes,
+        root,
+        session_state,
+        request.state.metrics,
+        None,
+        request.app.state.access_policy,
+    )
+    *parents, uid = [s for s in path.split("/") if s]
+    return (await root.lookup_adapter(parents) if parents else root), uid
+
+
 @visr_router.get("/binned/{path:path}")
 async def binned(  # type: ignore
     path: str,
@@ -668,20 +693,18 @@ async def binned(  # type: ignore
             and *thickness* is the half-width (points with
             ``|position - center| <= thickness`` are kept).
     """
-    root = request.app.state.root_tree
-    segments = [s for s in path.strip("/").split("/") if s]
-    uid = segments[0]
+    root, uid = await _find_run(
+        request, path, principal, authn_access_tags, authn_scopes, session_state
+    )
 
     # A UI polls this several times a second per client while points arrive only
     # every couple of seconds, so identical requests share one computation (and
     # one read of the files) and its result is reused for a moment, but only
     # while the run is where it was (see _run_progress).
-    # The key leaves out who is asking. That is safe only because the data is
-    # read through root_tree.lookup_adapter, which bypasses Tiled's access policy
-    # anyway; if per-run access control is added, the key needs the principal
-    # (or its access tags), or one user's result could be served to another.
+    # The key leaves out who is asking, since _find_run has already checked that
+    # they may read the run.
     key = (
-        uid,
+        path.strip("/"),
         tuple(sorted(request.query_params.multi_items())),
         await _run_progress(root, uid),
     )
@@ -1194,12 +1217,13 @@ async def render(  # type: ignore
             status_code=400,
             detail="line_width must be in (0, 20], line_opacity in [0, 1]",
         )
-    root = request.app.state.root_tree
-    uid = [s for s in path.strip("/").split("/") if s][0]
-    # Shared like /binned's results, and with the same caveat about access control.
+    root, uid = await _find_run(
+        request, path, principal, authn_access_tags, authn_scopes, session_state
+    )
+    # Shared like /binned's results.
     key = (
         "render",
-        uid,
+        path.strip("/"),
         tuple(sorted(request.query_params.multi_items())),
         await _run_progress(root, uid),
     )

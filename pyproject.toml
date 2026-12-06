@@ -13,7 +13,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 description = "Tiled server with Diamond Light Source plugins"
-dependencies = ["tiled[server]>=0.2.18", "scanspec"]
+dependencies = ["tiled[server]>=0.2.23", "scanspec"]
 dynamic = ["version"]
 license.file = "LICENSE"
 readme = "README.md"
@@ -145,5 +145,15 @@ lint.select = [
 
 [tool.uv]
 # Match the versions in the ghcr.io/bluesky/tiled image the runtime stage extends
-# (built 2026-09-02); newer starlette breaks tiled's in-process test client
-constraint-dependencies = ["starlette<1.7", "fastapi<0.142"]
+# (built 2026-11-25)
+constraint-dependencies = ["starlette<1.11", "fastapi<0.166"]
+
+[tool.uv.sources]
+# v0.2.23 plus AccessPolicy.init_child_node and modify_data_source, which
+# dls_tiled.policy needs. Keep in step with TILED_REF in the Dockerfile, and go
+# back to the release once they are in one.
+tiled = { git = "https://github.com/ZohebShaikh/tiled", rev = "7201886b749c595698664400e5e1ecccbf80967f" }
+
+[tool.uv.extra-build-variables]
+# The fork has no tags to take a version from
+tiled = { SETUPTOOLS_SCM_PRETEND_VERSION = "0.2.23+dls.1", TILED_BUILD_SKIP_UI = "1" }

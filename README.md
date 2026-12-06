@@ -66,18 +66,35 @@ Ported from Hiran Wijesinghe's [visr-tiled](https://github.com/hyperrealist/visr
 
 `dls_tiled.policy:DiamondOpenPolicyAgentAuthorizationPolicy` is a tiled access
 policy that delegates every decision to an [Open Policy Agent](https://www.openpolicyagent.org/)
-server. Each request sends OPA the user's access token and the token audience,
-plus the node's proposal, visit and beamline (from a `{"proposal", "visit",
-"beamline"}` JSON tag in the node's `access_blob`) or its session number (from
-an integer tag). Reading, creating and modifying nodes need a user principal;
-anonymous requests and service principals get a 401.
+server. Each request sends OPA the user's access token, the token audience and
+the node's path in the tree. Reading, creating and modifying nodes need a user
+principal; anonymous requests and service principals get a 401.
 
-- reading: OPA returns the tags the user may see (`allowed_tags_endpoint`);
-  `["*"]` means everything.
-- creating a node: OPA returns the tag to store in the new node's `access_blob`
-  (`create_node_endpoint`).
-- changing a node's `access_blob`: OPA returns a yes/no (`modify_node_endpoint`).
-- scopes on a node: OPA returns the allowed scopes (`scopes_endpoint`).
+It goes with the tiled policy in [authz](https://github.com/DiamondLightSource/authz),
+which lays the tree out like this:
+
+| Path | Tag | Written by |
+| --- | --- | --- |
+| `i22` | `i22` | blueapi's service account, beamline and super admins |
+| `i22/public/...` | `public` | beamline and super admins |
+| `i22/cm12345-1` | `12345-1` | blueapi's service account |
+| `i22/cm12345-1/raw/<scan>` | `12345-1` | blueapi's service account |
+| `i22/cm12345-1/processed/<uuid>` | `12345-1,p` | users on the visit |
+
+- reading: OPA returns the tags the user may see on a beamline
+  (`allowed_tags_endpoint`); `["*"]` means everything.
+- creating a node: OPA returns the tags to store on it (`create_node_endpoint`),
+  whatever tags the client asked for.
+- changing a node's tags: OPA returns the tags it must have (`modify_node_endpoint`).
+- scopes on a node: OPA returns the allowed scopes (`scopes_endpoint`). The
+  authenticator's `scopes_map` must allow users the write scopes as well.
+
+Tiled reads registered files as itself rather than as the user. So under
+`processed`, files can only be registered by their full path, inside
+`visit_directory` for that visit, also after following symbolic links. This is
+checked when they are registered: a link changed later, or an external link
+inside an HDF5 file, is only held to tiled's `readable_storage`.
+Under `public` any local file can be registered, and `raw` isn't restricted.
 
 Every argument, with the defaults for the optional ones:
 
@@ -91,9 +108,12 @@ access_control:
     allowed_tags_endpoint: tiled/user_sessions
     scopes_endpoint: tiled/scopes
     modify_node_endpoint: tiled/modify_session
-    empty_access_blob_public: true  # allow creates with access_blob: null without asking OPA
+    visit_directory: /dls/{beamline}/data/*/{visit}   # "*" is one directory, the year
     provider: null
 ```
+
+This needs the two access policy hooks in [a fork of tiled](https://github.com/ZohebShaikh/tiled/tree/policy-node-location),
+which the image is built with.
 
 The endpoints are appended to `authorization_provider` as they are, so it needs
 a trailing `/`.
@@ -135,7 +155,7 @@ CREATE DATABASE data;
 Then start a throwaway tiled pod, exec into it and create the tables:
 
 ```bash
-kubectl run tiled-init -n tiled-staging --image=ghcr.io/bluesky/tiled:0.2.18 \
+kubectl run tiled-init -n tiled-staging --image=ghcr.io/bluesky/tiled:0.2.23 \
   --restart=Never --command \
   -- sleep infinity
 kubectl exec -it tiled-init -n tiled-staging -- bash

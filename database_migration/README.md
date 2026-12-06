@@ -2,7 +2,58 @@
 
 Commands to add a read-only role to the tiled Postgres database running in
 Kubernetes, back up every database as that role, and move runs into the
-`beamline/proposal/session` layout.
+`beamline/visit/raw` layout. Start with the [migration plan](#migration-plan).
+
+## Migration plan
+
+The layout, the tags and what tiled asks OPA all change together, so authz,
+dls-tiled, blueapi and the catalog have to be switched in one go, with tiled down.
+
+| | Before | After |
+| --- | --- | --- |
+| Runs | `<run>` or `i22/cm12345/cm12345-1/<run>` | `i22/cm12345-1/raw/<run>` |
+| Users' results | | `i22/cm12345-1/processed/<uuid>` |
+| Public data | | `i22/public/...` |
+| tiled | 0.2.18 | 0.2.23, with a new catalog and auth schema |
+
+**Beforehand**
+
+1. Release authz, then dls-tiled, then blueapi. In dls-tiled, point
+   `AUTHZ` and `AUTHZ_REF` in `test_integration.py` at the authz release.
+2. Rehearse on a copy: take a backup (steps 1 and 2 below) and run
+   `PROD_DUMP=backup/tiled.dump uv run pytest database_migration/test_integration.py`.
+   It migrates the dump and reads every run back. Note how long it takes, and
+   decide what to do about the runs it prints as skipped.
+3. Change the deployment's tiled config: remove `empty_access_blob_public`, set
+   `visit_directory` if `/dls/{beamline}/data/*/{visit}` is wrong, and give
+   users the write scopes in `scopes_map`.
+4. Tell users that paths change. Links and scripts using the old paths stop
+   working; a run's uid stays the same.
+
+**Switching over**
+
+1. Stop blueapi on every beamline, so that no scan is being written.
+2. Scale every tiled deployment to 0.
+3. Back up every database (step 2 below) and check the files.
+4. Migrate the catalog (step 3 below).
+5. Upgrade the auth database, from a pod with the new image:
+   `tiled admin upgrade-database postgresql+asyncpg://...:5432/auth`
+6. Switch OPA to the new policy release.
+7. Deploy the new dls-tiled and check that:
+   - a user on a visit can open a migrated run, and one who isn't gets a 404
+   - that user can create a node in the visit's `processed`, but not in `raw`
+   - registering a file from another visit is refused with a 403
+8. Deploy the new blueapi, run a scan, and find it under `raw`.
+
+**Going back**
+
+Once the catalog is migrated the old dls-tiled can't read it. Scale tiled to 0,
+[restore](#restore-from-the-backup-as-postgres) the `tiled` and `auth`
+databases, and go back to the previous authz, dls-tiled and blueapi releases
+together. Scans written since the switch are lost from tiled, though not their
+files, so finish step 7 before starting blueapi.
+
+## Commands
 
 Set these once in your shell:
 
@@ -137,33 +188,29 @@ tiled version in the runtime image):
 ```bash
 URI=postgresql://postgres:<password>@localhost:5432/tiled
 
-# Preview: prints what would move and retag, changes nothing
+# Preview: prints what would move, changes nothing
 uv run --script migrate_node_structure.py $URI --dry-run
 
-# Upgrade the tiled schema (to --revision, default head), then move the runs
-uv run --script migrate_node_structure.py $URI --revision head --authz-data data.json
+# Upgrade the catalog to tiled 0.2.23's schema, then move and tag the runs
+uv run --script migrate_node_structure.py $URI --authz-data data.json
 ```
 
-`--authz-data` is the authz bundle's `data.json` (in `bundle.tar.gz` from
-authz.diamond.ac.uk, or `GET /v1/data` from an OPA that has it loaded). The
-script uses it for nodes still tagged with a bare numeric session id that it
-can't move, such as runs without `start.instrument_session`: without the data
-they stay tagged with the id, which the current policy never grants, so only
-admins see them. With it they are retagged in place from that session's
-beamline, proposal and visit. They stay at the root, since the data has the
-proposal number but not the code (`cm`) the tree's keys use. The script prints
-how many ids it couldn't find.
+The move is one transaction: if it fails, only the schema upgrade has happened,
+and it can be run again. Running it twice is safe. The preview needs the
+database to be at tiled schema revision `e05e918092c3` or later, and says so if
+it isn't.
 
-Besides moving runs, it gives nodes already in the tree that carry only their
-own tag (from blueapi under an earlier policy, or an earlier run of this
-script) the full tag list the current policy stamps, so beamline and proposal
-grants reach them. Deploy the matching authz policy with it: under an older
-policy, a session member's beamline tag would match every node on the beamline.
+It moves runs from both earlier layouts, creates `processed` for each visit and
+`public` for each beamline, deletes the proposal containers that are left empty,
+and gives every node the tag the new policy has for its path.
 
-The dry run only works if the database is already at tiled schema revision
-`e05e918092c3` or later; otherwise it says so, and the real run upgrades it
-first. Running the migration twice is safe: the second run moves and retags
-nothing.
+Runs at the root without a usable `start.instrument` and
+`start.instrument_session` can't be placed, so they stay there and are listed.
+If one is tagged with its visit it gets the visit's new tag, so its users still
+see it. The oldest ones are tagged with a numeric session id, which takes
+`--authz-data` to translate: the authz bundle's `data.json` (in `bundle.tar.gz`
+from authz.diamond.ac.uk, or `GET /v1/data` from an OPA that has it loaded).
+Only super admins see what is left after that.
 
 ## Restore from the backup (as postgres)
 
