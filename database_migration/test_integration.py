@@ -50,7 +50,7 @@ DUMP = os.environ.get("PROD_DUMP")
 OLD_TILED = ["uv", "run", "--no-project", "--with", "tiled[server]==0.2.18", "tiled"]
 # The policy, until it is in a release of DiamondLightSource/authz
 AUTHZ = "https://github.com/ZohebShaikh/authz"
-AUTHZ_REF = "49ac14eaab70fad8d90c0ea7788716537c65e73f"
+AUTHZ_REF = "fc00542eb019b5beff0e737567cbd9fdbc6c59bb"
 # Runs at the root of a catalog in the old layout: (key, beamline, session).
 # The last two have nothing to place them by, so the migration skips them.
 SEED_RUNS = [
@@ -426,7 +426,6 @@ def test_containers(migrated):
         assert containers[f"{beamline}/public"] == ["public"]
         assert containers[f"{beamline}/{visit}"] == [tag]
         assert containers[f"{beamline}/{visit}/raw"] == [tag]
-        assert containers[f"{beamline}/{visit}/processed"] == [f"{tag},p"]
         # the proposal level is gone
         assert f"{beamline}/{visit.split('-')[0]}" not in containers
     if not DUMP:
@@ -506,6 +505,20 @@ def register(client: httpx.Client, path: str, file: str) -> int:
     body = {"id": key, "structure_family": "array", "metadata": {}, "specs": []}
     body["data_sources"] = [source]
     return client.post(f"/register/{parent}", json=body).status_code
+
+
+def test_user_makes_the_processed_folder(migrated):
+    _, moves, _ = migrated
+    visit = "/".join(first_visit(moves))
+    with tiled_client("blueapi") as client:
+        assert create(client, f"{visit}/processed") == 403
+    with tiled_client("alice") as client:
+        assert create(client, f"{visit}/other") == 403
+        assert create(client, f"{visit}/processed") == 200
+        assert create(client, f"{visit}/processed") == 409
+        # adding to the visit doesn't extend to changing it
+        for body in ({"metadata": {"a": 1}}, {"metadata": {}, "specs": []}):
+            assert client.put(f"/metadata/{visit}", json=body).status_code == 403
 
 
 def test_who_writes_where(migrated):

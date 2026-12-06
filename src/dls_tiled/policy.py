@@ -164,10 +164,12 @@ class DiamondOpenPolicyAgentAuthorizationPolicy(ExternalPolicyDecisionPoint):
         authn_scopes: Scopes,
         access_tags: AccessTags | None,
     ) -> tuple[bool, AccessTags]:
-        """Like creating a node, OPA answers with the tags the node must have."""
+        """Like creating a node, OPA answers with the tags the node must have.
+
+        tiled calls this for every change to a node's metadata, so OPA is asked
+        even if the tags stay the same: users on a visit have write:metadata on
+        its folder, to add processed to it, but may not change the folder."""
         _check_principal(principal)
-        if access_tags == node.access_tags:  # type: ignore
-            return (False, node.access_tags)  # type: ignore
         decision = await self._get_external_decision(
             self._modify_node,
             self.build_input(

@@ -41,7 +41,8 @@ dls-tiled, blueapi and the catalog have to be switched in one go, with tiled dow
 6. Switch OPA to the new policy release.
 7. Deploy the new dls-tiled and check that:
    - a user on a visit can open a migrated run, and one who isn't gets a 404
-   - that user can create a node in the visit's `processed`, but not in `raw`
+   - that user can create the visit's `processed` and a node in it, but nothing
+     in `raw`
    - registering a file from another visit is refused with a 403
 8. Deploy the new blueapi, run a scan, and find it under `raw`.
 
@@ -200,8 +201,8 @@ and it can be run again. Running it twice is safe. The preview needs the
 database to be at tiled schema revision `e05e918092c3` or later, and says so if
 it isn't.
 
-It moves runs from both earlier layouts, creates `processed` for each visit and
-`public` for each beamline, deletes the proposal containers that are left empty,
+It moves runs from both earlier layouts, creates `public` for each beamline,
+deletes the proposal containers that are left empty,
 and gives every node the tag the new policy has for its path.
 
 Runs at the root without a usable `start.instrument` and

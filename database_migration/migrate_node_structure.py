@@ -13,11 +13,11 @@ After:              root/<beamline>/<visit>/raw/<run>
 The catalog schema is upgraded to tiled 0.2.23 first. Everything after that is
 one transaction, so it happens completely or not at all.
 
-Each visit also gets a processed container and each beamline a public one, and
-proposal and visit containers left empty by the move are deleted. Tags are the
-ones tiled.rego gives each path: the beamline, "public", 12345-1, and
-"12345-1,p" for processed. Whatever a moved run's nodes were tagged with before
-is replaced, including nodes that had no tags.
+Each beamline also gets a public container, and proposal and visit containers
+left empty by the move are deleted. Tags are the ones tiled.rego gives each
+path: the beamline, "public", and 12345-1 for a visit and its raw data. Whatever
+a moved run's nodes were tagged with before is replaced, including nodes that
+had no tags.
 
 Runs at the root without start.instrument / start.instrument_session, or whose
 instrument_session doesn't parse, are left where they are and listed. If they
@@ -300,7 +300,6 @@ async def migrate(uri: str, dry_run: bool, sessions: dict) -> None:
                 raw_ids[beamline, visit] = raw
                 tag(node_id, name, subtree=False)
                 tag(raw, name)
-                tag(await get_or_create(conn, node_id, "processed"), f"{name},p")
 
             if moves:
                 await move(

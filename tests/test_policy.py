@@ -256,13 +256,13 @@ async def test_create_without_a_path_is_refused(policy, user, opa):
         await policy.init_node(user, None, set(), frozenset({"public"}))
 
 
-async def test_modify_node_identical_tags_skips_opa(policy, user, opa):
-    node = Node(*RAW, tags=("1234-5",))
+async def test_modify_node_identical_tags_still_asks_opa(policy, user, opa):
+    # the metadata may be what changes
+    opa.responses[OPA + "tiled/modify_session"] = {}
+    node = Node("i22", "cm1234-5", tags=("1234-5",))
 
-    result = await policy.modify_node(node, user, None, set(), frozenset({"1234-5"}))
-
-    assert result == (False, frozenset({"1234-5"}))
-    assert opa.requests == []
+    with pytest.raises(ValueError, match="Permission denied"):
+        await policy.modify_node(node, user, None, set(), frozenset({"1234-5"}))
 
 
 async def test_modify_node_keeps_the_tags_opa_gives(policy, user, opa):

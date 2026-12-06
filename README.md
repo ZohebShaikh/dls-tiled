@@ -79,7 +79,7 @@ which lays the tree out like this:
 | `i22/public/...` | `public` | beamline and super admins |
 | `i22/cm12345-1` | `12345-1` | blueapi's service account |
 | `i22/cm12345-1/raw/<scan>` | `12345-1` | blueapi's service account |
-| `i22/cm12345-1/processed/<uuid>` | `12345-1,p` | users on the visit |
+| `i22/cm12345-1/processed/<uuid>` | `12345-1,p` | users on the visit, see [below](#writing-processed-data-from-a-workflow) |
 
 - reading: OPA returns the tags the user may see on a beamline
   (`allowed_tags_endpoint`); `["*"]` means everything.
@@ -119,6 +119,92 @@ The endpoints are appended to `authorization_provider` as they are, so it needs
 a trailing `/`.
 
 Ported from Zoheb Shaikh's [diamond-tiled](https://github.com/DiamondLightSource/diamond-tiled).
+
+### Writing processed data from a workflow
+
+blueapi creates `i22/cm12345-1/raw` when the visit's first scan is run. Nothing
+creates `i22/cm12345-1/processed` in advance: each workflow creates it if it
+isn't there yet, then writes its results to a new container inside.
+
+The workflow has to use the access token of a user on the visit. blueapi's
+service account can't create `processed` or write to it.
+
+```python
+import os
+
+import httpx2
+import numpy
+from tiled.client import from_uri
+from tiled.client.utils import ClientError
+
+
+class BearerAuth(httpx2.Auth):
+    """Use a token we already have. With only a header set, from_uri would still
+    ask for a login."""
+
+    def auth_flow(self, request):
+        request.headers["Authorization"] = f"Bearer {os.environ['ACCESS_TOKEN']}"
+        yield request
+
+
+# e.g. https://tiled.example.com/api/v1
+client = from_uri(os.environ["TILED_URL"], auth=BearerAuth())
+visit = client["i22/cm12345-1"]
+
+# Create it and accept a 409, rather than look first: another workflow may be
+# doing the same at this moment.
+try:
+    processed = visit.create_container("processed")
+except ClientError as e:
+    if e.response.status_code != 409:
+        raise
+    processed = visit["processed"]
+
+# Without a key, tiled names the container with a new uuid
+result = processed.create_container(metadata={"raw": "<uid of the scan>"})
+
+# Either send tiled the data...
+result.write_array(numpy.ones((2, 3)), key="sum")
+```
+
+or leave it in a file that the workflow wrote to the visit's directory, and
+register that:
+
+```python
+from tiled.structures.array import ArrayStructure
+from tiled.structures.core import StructureFamily
+from tiled.structures.data_source import Asset, DataSource, Management
+
+result.new(
+    StructureFamily.array,
+    [
+        DataSource(
+            structure_family=StructureFamily.array,
+            structure=ArrayStructure.from_array(numpy.ones((2, 3))),
+            mimetype="application/x-hdf5",
+            parameters={"dataset": "entry/sum"},
+            management=Management.external,
+            assets=[
+                Asset(
+                    data_uri="file://localhost/dls/i22/data/2026/cm12345-1/processed/sum.h5",
+                    is_directory=False,
+                    parameter="data_uris",
+                    num=0,
+                )
+            ],
+        )
+    ],
+    key="sum-from-file",
+)
+```
+
+Don't pass `access_tags`: they are set from the path. What can go wrong:
+
+| Response | Reason |
+| --- | --- |
+| `KeyError` for the visit | the user isn't on the visit, or it has no scans yet |
+| 403 creating `processed` | the token isn't that of a user on the visit, or `scopes_map` doesn't allow users to write |
+| 403 registering a file | it isn't the full path of a file in the visit's directory |
 
 ## Helm chart
 
