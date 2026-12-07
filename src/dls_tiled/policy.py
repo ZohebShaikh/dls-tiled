@@ -32,6 +32,7 @@ from tiled.access_control.access_policies import (
 )
 from tiled.access_control.protocols import normalize_access_tags
 from tiled.access_control.scopes import NO_SCOPES
+from tiled.adapters.mapping import MapAdapter
 from tiled.adapters.protocols import BaseAdapter
 from tiled.catalog.adapter import file_uris_outside_directories
 from tiled.queries import AccessTagsFilter
@@ -85,6 +86,14 @@ async def _path(node: BaseAdapter | None) -> list[str] | None:
     if not hasattr(node, "path_segments"):
         return None
     return list(await node.path_segments())  # type: ignore
+
+
+def _holds_file_contents(node: BaseAdapter) -> bool:
+    """Whether the node's children are in a registered file, so have no tags."""
+    if hasattr(node, "path_segments"):
+        return bool(node.node.data_sources)  # type: ignore
+    # A plain MapAdapter is what tiled joins several configured trees with.
+    return type(node) is not MapAdapter
 
 
 class DiamondOpenPolicyAgentAuthorizationPolicy(ExternalPolicyDecisionPoint):
@@ -199,7 +208,12 @@ class DiamondOpenPolicyAgentAuthorizationPolicy(ExternalPolicyDecisionPoint):
         anyone on a visit could register, and then read, another visit's files.
         Raw nodes are only written by the beamline's service account, which
         registers whatever the detectors wrote.
+
+        Plain containers have no data source, so refusing any on the folders of
+        the layout keeps those from being made as an array, a table or a file.
         """
+        if len(path) <= 2 or (len(path) == 3 and path[1] != "public"):
+            raise ValueError(f"{'/'.join(path)} must be a plain container")
         area = path[1:2] if path[1:2] == ["public"] else path[2:3]
         if area == ["raw"]:
             return
@@ -281,6 +295,10 @@ class DiamondOpenPolicyAgentAuthorizationPolicy(ExternalPolicyDecisionPoint):
         scopes: Scopes,
     ) -> Filters:
         _check_principal(principal)
+        if _holds_file_contents(node):
+            # Whoever can see the file can see what is in it, and the adapters
+            # for files can't filter by tag.
+            return ALL_ACCESS
         # Only the beamline, which is all user_sessions looks at, so that one
         # answer can be reused for the whole beamline.
         path = (await _path(node) or [])[:1]

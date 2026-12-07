@@ -1,18 +1,28 @@
 import base64
 import json
 import uuid
+from collections import defaultdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import h5py
 import httpx2
+import numpy
 import pytest
+import zarr
 from fastapi import HTTPException
 from pydantic import HttpUrl, SecretStr
 from tiled.access_control import access_policies
 from tiled.access_control.access_policies import ALL_ACCESS, NO_ACCESS
+from tiled.access_control.protocols import ApprovedAccessTags
+from tiled.adapters.mapping import MapAdapter
+from tiled.catalog import in_memory
 from tiled.config import parse_configs
 from tiled.queries import AccessTagsFilter
+from tiled.server.dependencies import get_entry
 from tiled.server.schemas import Asset, DataSource, Principal, PrincipalType
+from tiled.structures.container import ContainerStructure
 from tiled.structures.core import StructureFamily
 from tiled.structures.data_source import Management
 
@@ -90,6 +100,7 @@ class Node(Any):
     def __init__(self, *path: str, tags: tuple[str, ...] = ()):
         self.path = path
         self.access_tags = frozenset(tags)
+        self.node = SimpleNamespace(data_sources=[])
 
     async def path_segments(self):
         return list(self.path)
@@ -167,6 +178,81 @@ async def test_filters_wildcard_is_all_access(policy, user, opa):
     opa.responses[OPA + "tiled/user_sessions"] = {"result": ["*"]}
 
     assert await policy.filters(Node(), user, None, set(), set()) is ALL_ACCESS
+
+
+async def test_filters_keeps_the_filter_on_configured_trees(policy, user, opa):
+    opa.responses[OPA + "tiled/user_sessions"] = {"result": ["1-1"]}
+
+    filters = await policy.filters(MapAdapter({}), user, None, set(), set())
+
+    assert filters == [AccessTagsFilter(tags=["1-1"])]
+
+
+@pytest.mark.parametrize("tags", [["1-1"], ["2-1"]])
+@pytest.mark.parametrize("kind", ["hdf5", "zarr"])
+async def test_browse_inside_a_registered_file(policy, user, opa, tmp_path, kind, tags):
+    """Through tiled's own lookup: the file's tag covers all that is in it."""
+    opa.responses[OPA + "tiled/user_sessions"] = {"result": tags}
+    opa.responses[OPA + "tiled/scopes"] = {"result": ["read:metadata", "read:data"]}
+    file = tmp_path / "file"
+    if kind == "hdf5":
+        with h5py.File(file, "w") as f:
+            f["entry/x"] = numpy.ones(2)
+    else:
+        zarr.open_group(file, mode="w").create_group("entry").create_array(
+            "x", data=numpy.ones(2)
+        )
+    source = DataSource(
+        structure_family=StructureFamily.container,
+        structure=ContainerStructure(keys=["entry"]),
+        mimetype=f"application/x-{kind}",
+        management=Management.external,
+        assets=[
+            Asset(
+                data_uri=f"file://localhost{file}",
+                is_directory=kind == "zarr",
+                parameter="data_uris" if kind == "hdf5" else "data_uri",
+                num=0 if kind == "hdf5" else None,
+            )
+        ],
+    )
+    metrics = defaultdict(lambda: defaultdict(float))
+    catalog: Any = in_memory(readable_storage=[str(tmp_path)])
+    await catalog.startup()
+    try:
+        await catalog.create_node(
+            structure_family=StructureFamily.container,
+            metadata={},
+            key="file",
+            data_sources=[source],
+            access_tags=ApprovedAccessTags(["1-1"]),
+        )
+
+        async def get(path) -> Any:
+            return await get_entry(
+                path,
+                ["read:data"],
+                user,
+                None,
+                set(),
+                catalog,
+                {},
+                metrics,
+                None,
+                policy,
+            )
+
+        if tags == ["1-1"]:
+            assert list(await (await get("file")).keys_range()) == ["entry"]
+            assert list((await get("file/entry")).keys()) == ["x"]
+            assert (await get("file/entry/x")).structure().shape == (2,)
+        else:
+            for path in ("file", "file/entry", "file/entry/x"):
+                with pytest.raises(HTTPException) as e:
+                    await get(path)
+                assert e.value.status_code == 404
+    finally:
+        await catalog.shutdown()
 
 
 def jwt(claims: dict) -> str:
@@ -442,6 +528,23 @@ async def test_raw_is_not_restricted(dls, user, opa):
     files = external("file://localhost/dls/i22/commissioning/a.h5")
 
     assert await register(dls, user, opa, RAW, files) is None
+
+
+@pytest.mark.parametrize("folder", [["i22"], RAW[:2], RAW, PROCESSED, PUBLIC])
+async def test_folders_of_the_layout_are_plain_containers(user, opa, folder):
+    where = (Node(*folder[:-1]), folder[-1])
+    policy = DiamondOpenPolicyAgentAuthorizationPolicy(HttpUrl(OPA), AUDIENCE)
+    opa.responses[OPA + "tiled/user_session"] = {"result": ["tag"]}
+    written = DataSource(
+        structure_family=StructureFamily.array,
+        structure=None,
+        management=Management.writable,
+    )
+
+    await policy.init_child_node(*where, [], user, None, set())
+    for source in (written, external("file://localhost/dls/i22/a.h5")):
+        with pytest.raises(ValueError, match="plain container"):
+            await policy.init_child_node(*where, [source], user, None, set())
 
 
 @pytest.mark.parametrize(

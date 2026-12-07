@@ -204,6 +204,7 @@ from the node's path and ignores the client's. What can go wrong:
 | --- | --- |
 | `KeyError` for the visit | the user isn't on the visit, or it has no scans yet |
 | 403 creating `processed` | the token isn't that of a user on the visit, or `scopes_map` doesn't allow users to write |
+| 403 writing to `processed` itself | `processed` is a folder: create it as a container, then write inside it |
 | 403 registering a file | it isn't the full path of a file in the visit's directory |
 
 ### Known limitations
@@ -224,12 +225,6 @@ Access to files:
 
 Using the tree:
 
-- **Registered HDF5 and Zarr files can't be browsed as containers** by ordinary
-  users: listing or opening what is inside gives a 500. Register the datasets
-  in them as arrays instead, as in the example above.
-- **`processed` isn't checked to be a container.** A user who writes an array or
-  table with the key `processed` to the visit blocks its workflows. Nobody has the
-  scope to delete it through tiled, so that takes a change to the database.
 - **Visits have to be written without leading zeros.** `cm12345-01` is accepted,
   but gets its own folder, tagged `12345-01`, which the visit's users can't see.
 - **The proposal code isn't checked**, since authz only has the number.

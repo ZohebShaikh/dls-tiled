@@ -459,7 +459,8 @@ def create(client: httpx.Client, path: str, **extra) -> int:
     return client.post(f"/metadata/{parent}", json=body).status_code
 
 
-def register(client: httpx.Client, path: str, file: str) -> int:
+def register(client: httpx.Client, path: str, file: str, family: str = "array") -> int:
+    """Register a file's dataset "data", or all of it as a container."""
     parent, _, key = path.rpartition("/")
     data_type = {"endianness": "little", "kind": "f", "itemsize": 8}
     source = {
@@ -483,7 +484,10 @@ def register(client: httpx.Client, path: str, file: str) -> int:
             }
         ],
     }
-    body = {"id": key, "structure_family": "array", "metadata": {}, "specs": []}
+    if family == "container":
+        source |= {"structure": {"keys": ["entry"]}, "parameters": {}}
+        source["structure_family"] = family
+    body = {"id": key, "structure_family": family, "metadata": {}, "specs": []}
     body["data_sources"] = [source]
     return client.post(f"/register/{parent}", json=body).status_code
 
@@ -495,6 +499,10 @@ def test_user_makes_the_processed_folder(migrated):
         assert create(client, f"{visit}/processed") == 403
     with tiled_client("alice") as client:
         assert create(client, f"{visit}/other") == 403
+        beamline, name = first_visit(moves)
+        file = f"/dls/{beamline}/data/2026/{name}/a.h5"
+        for family in ("array", "container"):
+            assert register(client, f"{visit}/processed", file, family) == 403
         assert create(client, f"{visit}/processed") == 200
         assert create(client, f"{visit}/processed") == 409
         # adding to the visit doesn't extend to changing it
@@ -543,6 +551,28 @@ def test_register_only_the_visits_files(migrated):
             "/etc/passwd",
         ):
             assert register(client, f"{processed}/bad", file) == 403, file
+
+
+def test_browse_inside_a_registered_file(migrated):
+    _, moves = migrated
+    beamline, visit = first_visit(moves)
+    file = f"/dls/{beamline}/data/2026/{visit}/browse.h5"
+    script = (
+        "import h5py, os, sys; os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)"
+        "; h5py.File(sys.argv[1], 'w')['entry/x'] = [1.0, 2.0]"
+    )
+    compose("exec", "-T", "-u", "root", "tiled", "python", "-c", script, file)
+    node = f"{beamline}/{visit}/processed/browse"
+    with tiled_client("alice") as client:
+        assert register(client, node, file, "container") == 200
+        for path, keys in ((node, ["entry"]), (f"{node}/entry", ["x"])):
+            response = client.get(f"/search/{path}")
+            assert response.status_code == 200, response.text
+            assert [child["id"] for child in response.json()["data"]] == keys
+        response = client.get(
+            f"/array/full/{node}/entry/x", headers={"Accept": "application/json"}
+        )
+        assert response.json() == [1.0, 2.0]
 
 
 def test_rerun_changes_nothing(migrated):
