@@ -100,6 +100,44 @@ a trailing `/`.
 
 Ported from Zoheb Shaikh's [diamond-tiled](https://github.com/DiamondLightSource/diamond-tiled).
 
+## POSIX access check sidecar
+
+`dls_tiled.access_check` answers "can this POSIX user (uid and groups) read this
+path?" for tiled, which runs unprivileged and can't switch users itself. It runs
+as a sidecar in the tiled pod and listens on a Unix socket in a volume that only
+the two containers mount.
+
+Each request is handled in a forked child that drops to the user (groups, then
+gid, then uid) and calls `access(2)`, so the kernel decides, counting search
+permission on every parent directory and POSIX or NFSv4/GPFS ACLs. Once the uid
+changes the child has no capabilities left, and it exits after one answer. uid
+0 and gid 0 are refused, and paths are resolved as the user, so a symlink can't
+lead outside `--allowed-root`.
+
+```python
+import os
+
+from dls_tiled.access_check import check_access
+
+# groups with the primary group first; mode is any of "r", "w", "x"
+check_access(os.environ["DLS_TILED_ACCESS_CHECK_SOCKET"], 37144, [37144, 500],
+             "/dls/p51/data/2026/cm44254-1/x.h5", "r")
+```
+
+or `POST /access` with `{"uid", "gids", "path", "mode"}` over the socket, which
+returns `{"allowed": true|false}` (`400` for a bad request). `GET /healthz`
+returns `{"status": "ok"}`.
+
+Turn it on in the chart with `accessCheck.enabled: true`. It gets each
+beamline's `volumeMounts` (read-only) plus any in `accessCheck.volumeMounts`,
+and sets `DLS_TILED_ACCESS_CHECK_SOCKET` in the tiled container. It runs as root
+with every capability dropped except `SETUID` and `SETGID`, so the namespace's
+pod security policy must allow that (the Kubernetes "baseline" profile does;
+"restricted" doesn't).
+
+The answer is only true when it's given: permissions can change before tiled
+reads the file.
+
 ## Helm chart
 
 `Charts/tiled` is a generic Helm chart for the image, published on each tag to

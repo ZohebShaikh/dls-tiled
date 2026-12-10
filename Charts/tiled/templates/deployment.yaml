@@ -63,20 +63,62 @@ spec:
             {{- toYaml (merge (.readinessProbe | default dict) $.Values.readinessProbe) | nindent 12 }}
           resources:
             {{- toYaml $.Values.resources | nindent 12 }}
-          {{- with concat $.Values.volumeMounts (.volumeMounts | default list) }}
+          {{- $mounts := concat $.Values.volumeMounts (.volumeMounts | default list) }}
+          {{- if $.Values.accessCheck.enabled }}
+          {{- $mounts = append $mounts (dict "name" "access-check" "mountPath" $.Values.accessCheck.socketDir) }}
+          {{- end }}
+          {{- with $mounts }}
           volumeMounts:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with concat $.Values.extraEnvVars (.extraEnvVars | default list) }}
+          {{- $env := concat $.Values.extraEnvVars (.extraEnvVars | default list) }}
+          {{- if $.Values.accessCheck.enabled }}
+          {{- $env = append $env (dict "name" "DLS_TILED_ACCESS_CHECK_SOCKET" "value" (printf "%s/access.sock" $.Values.accessCheck.socketDir)) }}
+          {{- end }}
+          {{- with $env }}
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+        {{- if $.Values.accessCheck.enabled }}
+        # Answers "can this POSIX user read this path?" for tiled over a Unix
+        # socket in a volume only these two containers mount. It sees the same
+        # beamline data volumes, read-only. See the README.
+        - name: access-check
+          securityContext:
+            {{- toYaml $.Values.accessCheck.securityContext | nindent 12 }}
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          command:
+            - python
+            - -m
+            - dls_tiled.access_check
+            - --socket
+            - {{ printf "%s/access.sock" $.Values.accessCheck.socketDir }}
+            {{- range $.Values.accessCheck.allowedRoots }}
+            - --allowed-root
+            - {{ . }}
+            {{- end }}
+          resources:
+            {{- toYaml $.Values.accessCheck.resources | nindent 12 }}
+          volumeMounts:
+            - name: access-check
+              mountPath: {{ $.Values.accessCheck.socketDir }}
+            {{- range concat $.Values.accessCheck.volumeMounts (.volumeMounts | default list) }}
+            - {{- toYaml (merge (dict "readOnly" true) (omit . "readOnly")) | nindent 14 }}
+            {{- end }}
+        {{- end }}
       volumes:
         - name: config
           projected:
             sources:
               - configMap:
                   name: {{ include "tiled.fullname" $ }}-config
+        {{- if $.Values.accessCheck.enabled }}
+        - name: access-check
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- end }}
       {{- with concat $.Values.volumes (.volumes | default list) }}
         {{- toYaml . | nindent 8 }}
       {{- end }}

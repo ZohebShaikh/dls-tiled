@@ -179,6 +179,36 @@ envoy:
       drop:
         - ALL
 
+# Sidecar that tells tiled whether a POSIX user (uid and groups) can read a
+# path, by switching to that user in a short-lived child process and asking the
+# kernel, so ACLs and parent directories count. It listens on a Unix socket that
+# only the tiled container can reach; tiled finds it in
+# $DLS_TILED_ACCESS_CHECK_SOCKET. See the README.
+accessCheck:
+  enabled: false
+  # Shared in-memory volume holding the socket
+  socketDir: /run/access-check
+  # Only answer for paths under these (resolved as the user); others are "no"
+  allowedRoots:
+    - /dls
+  # Mounted read-only in the sidecar, as well as each beamline's volumeMounts
+  volumeMounts: []
+  resources: {}
+  # Runs as root to switch users, but with every capability dropped except
+  # the two it needs; a child loses even those once it becomes the user. The
+  # cluster's pod security policy must allow this.
+  securityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+      add:
+        - SETUID
+        - SETGID
+
 resources: {}
   # We usually recommend not to specify default resources and to leave this as a conscious
   # choice for the user. This also increases chances charts run on environments with little
