@@ -106,11 +106,7 @@ def parse_request(body: bytes) -> AccessRequest:
         raise ValueError("path must be an absolute path")
 
     mode_name = data.get("mode", "r")
-    if (
-        not isinstance(mode_name, str)
-        or not mode_name
-        or set(mode_name) - set(MODES)
-    ):
+    if not isinstance(mode_name, str) or not mode_name or set(mode_name) - set(MODES):
         raise ValueError("mode must be made of the letters r, w and x")
     mode = 0
     for letter in mode_name:
